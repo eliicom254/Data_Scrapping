@@ -1,0 +1,298 @@
+"""
+Find YouTube channels created within a date window and that perform well.
+
+Usage:
+ - Set API_KEY
+ - Run: python yt_channel_finder.py
+"""
+
+import requests
+import csv
+import time
+from datetime import datetime, timedelta, timezone
+from dateutil import parser as dateparser
+import math
+import sys
+
+API_KEY = "REPLACE_WITH_YOUR_API_KEY"  # <- replace with your key
+BASE_URL = "https://www.googleapis.com/youtube/v3"
+
+# Config
+WINDOW = "6m"   # "6m" for 6 months, "1y" for 1 year
+MAX_SEARCH_RESULTS = 50   # max per API call (50)
+SLEEP_BETWEEN_CALLS = 0.2  # polite pause between successful calls
+RECENT_VIDEOS_TO_CHECK = 5  # number of recent videos to use for avg views
+MIN_SUBSCRIBERS = 500      # filter: minimum subscribers to consider "performing well"
+MIN_AVG_VIEWS = 1000       # filter: minimum average views among recent videos
+MIN_VIEWS_TO_SUBS_RATIO = 0.1  # avg_views / subs >= this threshold
+SEARCH_PAGE_LIMIT = 5      # pages of search results to inspect (to save quota)
+
+# ---- Utilities ----
+def isoformat_rfc3339(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+def get_window_dates(window: str):
+    now = datetime(2024, 10, 1, tzinfo=timezone.utc)  # Use a recent past date for testing
+    if window == "6m":
+        start = now - timedelta(days=182)
+    elif window == "1y":
+        start = now - timedelta(days=365)
+    else:
+        raise ValueError("Invalid window: choose '6m' or '1y'")
+    return start, now
+
+def safe_int(x):
+    try:
+        return int(x)
+    except Exception:
+        return 0
+
+def request_with_backoff(url, params, max_retries=5):
+    attempt = 0
+    while True:
+        try:
+            resp = requests.get(url, params=params, timeout=20)
+            if resp.status_code == 200:
+                return resp.json()
+            # handle rate limit / server errors with backoff
+            if resp.status_code in (429, 500, 502, 503, 504):
+                attempt += 1
+                if attempt > max_retries:
+                    resp.raise_for_status()
+                wait = min(60, (2 ** attempt))
+                print(f"Got {resp.status_code}. Backing off {wait}s (attempt {attempt}/{max_retries})...")
+                time.sleep(wait)
+                continue
+            resp.raise_for_status()
+        except requests.RequestException as e:
+            attempt += 1
+            if attempt > max_retries:
+                print("Request failed:", e)
+                raise
+            wait = min(60, (2 ** attempt))
+            print(f"Request exception: {e}. Retrying in {wait}s (attempt {attempt}/{max_retries})...")
+            time.sleep(wait)
+
+# ---- Step 1: Search recent videos to find channels ----
+def search_channels_by_videos(published_after: str, published_before: str):
+    """
+    Search for videos published in the date range, collect unique channel IDs.
+    Returns a tuple: (list_of_found_items, set_of_channel_ids)
+    found_item is dict with keys: videoId, channelId, title, publishedAt
+    """
+    url = f"{BASE_URL}/search"
+    params = {
+        "part": "snippet",
+        "type": "video",
+        "publishedAfter": published_after,
+        "publishedBefore": published_before,
+        "maxResults": MAX_SEARCH_RESULTS,
+        "key": API_KEY,
+        "order": "date"
+    }
+    channel_ids = set()
+    found_items = []
+    next_page_token = None
+    pages = 0
+
+    while pages < SEARCH_PAGE_LIMIT:
+        if next_page_token:
+            params["pageToken"] = next_page_token
+        data = request_with_backoff(url, params)
+        items = data.get("items", [])
+        for item in items:
+            snippet = item.get("snippet", {})
+            video_id = item.get("id", {}).get("videoId")
+            channel_id = snippet.get("channelId")
+            published_at = snippet.get("publishedAt")
+            title = snippet.get("title")
+            if channel_id:
+                channel_ids.add(channel_id)
+            found_items.append({
+                "videoId": video_id,
+                "channelId": channel_id,
+                "title": title,
+                "publishedAt": published_at
+            })
+        next_page_token = data.get("nextPageToken")
+        pages += 1
+        if not next_page_token:
+            break
+        time.sleep(SLEEP_BETWEEN_CALLS)
+    print(f"search: found {len(found_items)} videos, {len(channel_ids)} unique channels (limited by {SEARCH_PAGE_LIMIT} pages).")
+    return found_items, list(channel_ids)
+
+# ---- Step 2: Get channel stats ----
+def get_channel_stats(channel_ids):
+    """
+    Get channels.list for up to 50 channel IDs at a time.
+    Returns dict channelId -> channel info (snippet, statistics)
+    """
+    url = f"{BASE_URL}/channels"
+    results = {}
+    for i in range(0, len(channel_ids), 50):
+        batch = channel_ids[i:i+50]
+        params = {
+            "part": "snippet,statistics,contentDetails",
+            "id": ",".join(batch),
+            "key": API_KEY,
+            "maxResults": 50
+        }
+        data = request_with_backoff(url, params)
+        for ch in data.get("items", []):
+            cid = ch.get("id")
+            results[cid] = ch
+        time.sleep(SLEEP_BETWEEN_CALLS)
+    return results
+
+# ---- Step 3: Get recent videos of a channel ----
+def get_recent_videos_of_channel(channel_id, max_results=RECENT_VIDEOS_TO_CHECK):
+    url = f"{BASE_URL}/search"
+    params = {
+        "part": "id,snippet",
+        "channelId": channel_id,
+        "order": "date",
+        "maxResults": max_results,
+        "type": "video",
+        "key": API_KEY
+    }
+    data = request_with_backoff(url, params)
+    vids = []
+    for item in data.get("items", []):
+        vid = item.get("id", {}).get("videoId")
+        if vid:
+            vids.append(vid)
+    time.sleep(SLEEP_BETWEEN_CALLS)
+    return vids
+
+# ---- Step 4: Get videos stats ----
+def get_videos_stats(video_ids):
+    """
+    Fetch videos.list statistics for up to 50 videos per call.
+    Returns dict videoId -> video item (with statistics and snippet)
+    """
+    url = f"{BASE_URL}/videos"
+    results = {}
+    for i in range(0, len(video_ids), 50):
+        batch = video_ids[i:i+50]
+        params = {
+            "part": "snippet,statistics",
+            "id": ",".join(batch),
+            "key": API_KEY
+        }
+        data = request_with_backoff(url, params)
+        for v in data.get("items", []):
+            vid = v.get("id")
+            results[vid] = v
+        time.sleep(SLEEP_BETWEEN_CALLS)
+    return results
+
+# ---- Core evaluation ----
+def evaluate_channels(window="6m"):
+    start_dt, end_dt = get_window_dates(window)
+    published_after = isoformat_rfc3339(start_dt)
+    published_before = isoformat_rfc3339(end_dt)
+
+    print("Searching videos published between", published_after, "and", published_before)
+    _, channel_ids = search_channels_by_videos(published_after, published_before)
+    if not channel_ids:
+        print("No channels found in the window.")
+        return []
+
+    # limit total channels fetched to avoid huge quota usage (you can increase)
+    MAX_CHANNELS_TO_FETCH = 200
+    channel_ids = channel_ids[:MAX_CHANNELS_TO_FETCH]
+    print(f"Fetching channel details for {len(channel_ids)} channels...")
+
+    channel_stats = get_channel_stats(channel_ids)
+
+    output = []
+    for ch_id in channel_ids:
+        chinfo = channel_stats.get(ch_id)
+        if not chinfo:
+            # skip channels we couldn't fetch
+            print(f"Warning: channel {ch_id} details not available (skipping).")
+            continue
+        snippet = chinfo.get("snippet", {})
+        stats = chinfo.get("statistics", {})
+        subs = safe_int(stats.get("subscriberCount"))
+        total_views = safe_int(stats.get("viewCount"))
+        total_videos = safe_int(stats.get("videoCount"))
+        created_at = snippet.get("publishedAt")
+        title = snippet.get("title", "<no title>")
+
+        # get recent videos
+        recent_vids = get_recent_videos_of_channel(ch_id, max_results=RECENT_VIDEOS_TO_CHECK)
+        video_stats = get_videos_stats(recent_vids) if recent_vids else {}
+        views_list = []
+        likes_list = []
+        for vid in recent_vids:
+            v = video_stats.get(vid)
+            if not v:
+                continue
+            views_list.append(safe_int(v.get("statistics", {}).get("viewCount")))
+            likes_list.append(safe_int(v.get("statistics", {}).get("likeCount")))
+
+        avg_views = int(sum(views_list) / len(views_list)) if views_list else 0
+        total_likes = sum(likes_list)
+        views_per_sub = (avg_views / subs) if subs > 0 else 0.0
+
+        # compute a simple score (tweak weights as desired)
+        score = (avg_views * 0.6) + (subs * 0.3) + (total_views * 0.1)
+
+        output.append({
+            "channelId": ch_id,
+            "title": title,
+            "link": f"https://www.youtube.com/channel/{ch_id}",
+            "createdAt": created_at,
+            "subs": subs,
+            "total_views": total_views,
+            "total_videos": total_videos,
+            "total_likes": total_likes,
+            "recent_video_count_used": len(views_list),
+            "avg_recent_views": avg_views,
+            "avg_views_to_subs_ratio": round(views_per_sub, 4),
+            "score": round(score, 2)
+        })
+    return output
+
+def save_csv(records, filename="test_channels.csv"):
+    if not records:
+        print("No records to save.")
+        return
+    keys = list(records[0].keys())
+    with open(filename, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=keys)
+        writer.writeheader()
+        for r in records:
+            writer.writerow(r)
+    print("Saved", filename)
+
+def main():
+    if API_KEY.startswith("REPLACE"):
+        print("Please set your API_KEY in the script before running.")
+        sys.exit(1)
+
+    candidates = evaluate_channels(window=WINDOW)
+
+    # Filter "performing well" by thresholds
+    filtered = []
+    for c in candidates:
+        if (c["subs"] >= MIN_SUBSCRIBERS and
+            c["avg_recent_views"] >= MIN_AVG_VIEWS and
+            (c["avg_views_to_subs_ratio"] >= MIN_VIEWS_TO_SUBS_RATIO)):
+            filtered.append(c)
+
+    # Sort by createdAt descending (newest first) — handle missing createdAt safely
+    def parse_created(x):
+        try:
+            return dateparser.parse(x["createdAt"])
+        except Exception:
+            return datetime(1970,1,1, tzinfo=timezone.utc)
+
+    filtered_sorted = sorted(filtered, key=parse_created, reverse=True)
+    print(f"Found {len(filtered_sorted)} channels that match thresholds.")
+    save_csv(filtered_sorted)
+
+if __name__ == "__main__":
+    main()
